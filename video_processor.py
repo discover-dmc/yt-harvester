@@ -3,20 +3,26 @@ import gspread
 import yt_dlp
 import time
 from datetime import timedelta
-from tqdm import tqdm
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from colorama import Fore, Style, init
+
+# New "Creative" UI Library
+from rich.console import Console
+from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, TimeElapsedColumn
+from rich.panel import Panel
+from rich.table import Table
+from rich.layout import Layout
+from rich import box
 
 # --- CONFIGURATION ---
 INPUT_CSV_FILE = 'Dom Snow-videos.csv'
-GOOGLE_SHEET_NAME = 'hacklists' # The name of the entire Spreadsheet file
-TARGET_TAB_NAME = 'yt_101225'                 # The specific tab (worksheet) name you requested
+GOOGLE_SHEET_NAME = 'YouTube Metadata Export'
+TARGET_TAB_NAME = 'yt_101225'
 SERVICE_ACCOUNT_FILE = 'credentials.json'
-MAX_WORKERS = 5                               # How many videos to check at once (Speed boost)
+MAX_WORKERS = 5
 # ---------------------
 
-# Initialize colorama for colored output
-init(autoreset=True)
+# Initialize Rich Console
+console = Console()
 
 def get_video_metadata(video_id):
     """
@@ -32,7 +38,6 @@ def get_video_metadata(video_id):
     }
 
     try:
-        # We create a new instance per thread to avoid conflicts
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
             
@@ -58,102 +63,116 @@ def get_video_metadata(video_id):
             return metadata
 
     except Exception as e:
-        # Return None so we can skip this video in the final output
         return None
 
 def main():
-    print(f"\n{Fore.CYAN}{Style.BRIGHT}╔════════════════════════════════════════════════════╗")
-    print(f"{Fore.CYAN}{Style.BRIGHT}║   High-Speed YouTube Metadata Fetcher v2.0         ║")
-    print(f"{Fore.CYAN}{Style.BRIGHT}╚════════════════════════════════════════════════════╝{Style.RESET_ALL}\n")
+    # 1. Creative Banner
+    console.print(Panel.fit(
+        "[bold cyan]YouTube Metadata Harvester[/bold cyan]\n"
+        "[italic white]High-Speed Concurrent Processor[/italic white]",
+        border_style="cyan",
+        box=box.DOUBLE,
+        padding=(1, 4)
+    ))
 
-    # 1. Connect to Google Sheets
-    try:
-        print(f"{Fore.YELLOW}Creating connection to Google Sheets...{Style.RESET_ALL}")
-        gc = gspread.service_account(filename=SERVICE_ACCOUNT_FILE)
-        sh = gc.open(GOOGLE_SHEET_NAME)
-        
-        # Try to open the specific tab, or create it if it doesn't exist
+    # 2. Connect to Google Sheets (with Spinner)
+    worksheet = None
+    with console.status("[bold green]Authenticating with Google...[/bold green]", spinner="dots"):
         try:
-            worksheet = sh.worksheet(TARGET_TAB_NAME)
-        except gspread.WorksheetNotFound:
-            print(f"{Fore.MAGENTA}Tab '{TARGET_TAB_NAME}' not found. Creating it...{Style.RESET_ALL}")
-            worksheet = sh.add_worksheet(title=TARGET_TAB_NAME, rows=1000, cols=10)
-            
-        print(f"{Fore.GREEN}✔ Connected to sheet: {GOOGLE_SHEET_NAME} > {TARGET_TAB_NAME}{Style.RESET_ALL}")
-    except Exception as e:
-        print(f"{Fore.RED}✘ Error connecting to Google Sheets: {e}{Style.RESET_ALL}")
-        return
+            gc = gspread.service_account(filename=SERVICE_ACCOUNT_FILE)
+            sh = gc.open(GOOGLE_SHEET_NAME)
+            try:
+                worksheet = sh.worksheet(TARGET_TAB_NAME)
+            except gspread.WorksheetNotFound:
+                console.log(f"[yellow]Tab '{TARGET_TAB_NAME}' not found. Creating it...[/yellow]")
+                worksheet = sh.add_worksheet(title=TARGET_TAB_NAME, rows=1000, cols=10)
+            console.log(f"[green]✔ Connected to: [bold]{GOOGLE_SHEET_NAME}[/bold] > [bold]{TARGET_TAB_NAME}[/bold][/green]")
+        except Exception as e:
+            console.print(f"[bold red]✘ Connection Failed:[/bold red] {e}")
+            return
 
-    # 2. Read CSV
-    try:
-        print(f"{Fore.YELLOW}Reading input CSV...{Style.RESET_ALL}")
-        df = pd.read_csv(INPUT_CSV_FILE)
-        video_id_col = df.columns[0]
-        video_ids = df[video_id_col].dropna().unique().tolist()
-        print(f"{Fore.GREEN}✔ Found {len(video_ids)} unique videos to process.{Style.RESET_ALL}")
-    except Exception as e:
-        print(f"{Fore.RED}✘ Error reading CSV: {e}{Style.RESET_ALL}")
-        return
+    # 3. Read CSV
+    video_ids = []
+    with console.status("[bold blue]Reading CSV file...[/bold blue]", spinner="simpleDotsScrolling"):
+        try:
+            df = pd.read_csv(INPUT_CSV_FILE)
+            video_id_col = df.columns[0]
+            video_ids = df[video_id_col].dropna().unique().tolist()
+            time.sleep(0.5) # Slight pause for visual effect
+            console.log(f"[green]✔ Loaded {len(video_ids)} unique videos from {INPUT_CSV_FILE}[/green]")
+        except Exception as e:
+            console.print(f"[bold red]✘ CSV Error:[/bold red] {e}")
+            return
 
-    # 3. Setup Headers
+    # Setup Headers if needed
     headers = ['Video ID', 'URL', 'Artist', 'Title/Track', 'Duration', 'Record Label', 'Category', 'Upload Date']
-    
-    # Check if header row exists, if not, add it
-    existing_data = worksheet.get_all_values()
-    if not existing_data:
+    if not worksheet.get_all_values():
         worksheet.append_row(headers)
-    elif existing_data[0] != headers:
-        pass
 
-    # 4. Process Videos in Parallel
+    # 4. Processing Loop (The Creative Part)
     results_to_upload = []
     
-    print(f"\n{Fore.CYAN}Starting processing with {MAX_WORKERS} concurrent workers...{Style.RESET_ALL}")
+    # Custom Progress Bar Configuration
+    job_progress = Progress(
+        SpinnerColumn("earth"), # Earth spinning animation
+        TextColumn("[bold blue]{task.description}", justify="right"),
+        BarColumn(bar_width=None, style="cyan", complete_style="bold blue"),
+        TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+        TimeElapsedColumn(),
+        console=console,
+        expand=True
+    )
+
+    console.print(f"\n[bold white]Starting {MAX_WORKERS} concurrent workers...[/bold white]")
     
-    # ThreadPoolExecutor runs multiple downloads at once
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
-        # Submit all tasks
-        future_to_vid = {executor.submit(get_video_metadata, vid): vid for vid in video_ids}
+    with job_progress:
+        task_id = job_progress.add_task("Fetching Metadata...", total=len(video_ids))
         
-        # Custom progress bar format
-        # l_bar is left side, bar is the visual bar, r_bar is right side info
-        bar_format = "{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]"
-        
-        # tqdm creates the progress bar
-        pbar = tqdm(as_completed(future_to_vid), total=len(video_ids), 
-                   unit="vid", colour="green", bar_format=bar_format)
-        
-        for future in pbar:
-            data = future.result()
-            if data:
-                # Prepare row for Google Sheet
-                row = [
-                    data['Video ID'],
-                    data['URL'],
-                    data['Artist'],
-                    data['Title'],
-                    data['Duration'],
-                    data['Record Label'],
-                    data['Category'],
-                    data['Upload Date']
-                ]
-                results_to_upload.append(row)
-            else:
-                # If a video fails, we just continue; the error was caught in the function
-                pass
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            future_to_vid = {executor.submit(get_video_metadata, vid): vid for vid in video_ids}
+            
+            for future in as_completed(future_to_vid):
+                data = future.result()
+                if data:
+                    row = [
+                        data['Video ID'],
+                        data['URL'],
+                        data['Artist'],
+                        data['Title'],
+                        data['Duration'],
+                        data['Record Label'],
+                        data['Category'],
+                        data['Upload Date']
+                    ]
+                    results_to_upload.append(row)
+                
+                # Advance progress bar
+                job_progress.advance(task_id)
 
-    # 5. Batch Upload to Google Sheets
+    # 5. Batch Upload (with Summary Table)
     if results_to_upload:
-        print(f"\n{Fore.YELLOW}Uploading {len(results_to_upload)} rows to Google Sheets...{Style.RESET_ALL}")
-        try:
-            worksheet.append_rows(results_to_upload)
-            print(f"{Fore.GREEN}{Style.BRIGHT}✔ Success! Upload complete.{Style.RESET_ALL}")
-        except Exception as e:
-            print(f"{Fore.RED}✘ Error uploading data: {e}{Style.RESET_ALL}")
-    else:
-        print(f"{Fore.RED}No data found to upload.{Style.RESET_ALL}")
+        with console.status("[bold magenta]Uploading data to Cloud...[/bold magenta]", spinner="bouncingBall"):
+            try:
+                worksheet.append_rows(results_to_upload)
+                
+                # Create a Summary Table
+                table = Table(title="Execution Summary", box=box.ROUNDED)
+                table.add_column("Metric", style="cyan", no_wrap=True)
+                table.add_column("Value", style="magenta")
 
-    print(f"\n{Fore.CYAN}--- Job Finished ---{Style.RESET_ALL}")
+                table.add_row("Total Processed", str(len(video_ids)))
+                table.add_row("Successful Fetches", str(len(results_to_upload)))
+                table.add_row("Failed/Skipped", str(len(video_ids) - len(results_to_upload)))
+                table.add_row("Target Sheet", TARGET_TAB_NAME)
+
+                console.print("\n")
+                console.print(table)
+                console.print(f"[bold green]✔ Job Complete![/bold green]")
+                
+            except Exception as e:
+                console.print(f"[bold red]✘ Upload Failed:[/bold red] {e}")
+    else:
+        console.print("[bold red]No data found to upload.[/bold red]")
 
 if __name__ == "__main__":
     main()
